@@ -29,6 +29,8 @@ const MAX_STOP_REGEX_LEN: usize = 256;
 const MAX_STOP_REGEX_COUNT: usize = 32;
 const REQUEST_REASONING_END_TOKEN_IDS_KEY: &str = "__sglang_reasoning_end_token_ids";
 const MAX_REQUEST_REASONING_END_TOKEN_IDS: usize = 32;
+/// Python `UNCOMMITTED_OUTPUT_IDS_KEY`: the scheduler sets it on its own rows.
+const UNCOMMITTED_OUTPUT_IDS_KEY: &str = "__uncommitted_output_ids__";
 
 /// JSON values accepted by Python's `CustomParamValue`: a scalar, a list of
 /// scalars, or a string-keyed object whose values are scalars.
@@ -340,11 +342,12 @@ impl SamplingParams {
 
     /// `temperature` and `top_k` as the scheduler samples with them, which
     /// [`normalize`](Self::normalize) settles: a greedy temperature samples at
-    /// 1.0 from the top token, and `top_k = -1` is the whole vocabulary.
+    /// 1.0 from the top token, and `top_k = -1` is the whole vocabulary, as is
+    /// any `top_k` past `TOP_K_ALL` (the scheduler's sampling table is int32).
     pub fn sampled_temperature_top_k(&self) -> (f64, i64) {
         if (0.0..SAMPLING_EPS).contains(&self.temperature) {
             (1.0, 1)
-        } else if self.top_k == -1 {
+        } else if self.top_k == -1 || self.top_k > TOP_K_ALL {
             (self.temperature, TOP_K_ALL)
         } else {
             (self.temperature, self.top_k)
@@ -541,6 +544,15 @@ impl SamplingParams {
                 }
             }
         }
+        if self
+            .custom_params
+            .as_ref()
+            .is_some_and(|params| params.contains_key(UNCOMMITTED_OUTPUT_IDS_KEY))
+        {
+            return Err(bad(format!(
+                "custom_params key '{UNCOMMITTED_OUTPUT_IDS_KEY}' is reserved for the engine."
+            )));
+        }
         if let Some(value) = self
             .custom_params
             .as_ref()
@@ -691,6 +703,14 @@ mod tests {
             norm(r#"{"top_k": -1, "temperature": 0.7}"#).top_k,
             TOP_K_ALL
         );
+    }
+
+    #[test]
+    fn topk_above_all_is_capped() {
+        for top_k in [TOP_K_ALL + 1, 1 << 31, i64::MAX] {
+            let sp = norm(&format!(r#"{{"top_k": {top_k}, "temperature": 0.7}}"#));
+            assert_eq!(sp.top_k, TOP_K_ALL, "top_k {top_k}");
+        }
     }
 
     #[test]
@@ -1095,6 +1115,22 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn uncommitted_output_ids_param_is_reserved() {
+        for body in [
+            r#"{"custom_params":{"__uncommitted_output_ids__":1}}"#,
+            r#"{"custom_params":{"__uncommitted_output_ids__":[1,2]}}"#,
+            r#"{"custom_params":{"__uncommitted_output_ids__":null}}"#,
+        ] {
+            assert!(norm_err(body).to_string().contains("reserved"), "{body}");
+        }
+        assert!(
+            norm(r#"{"custom_params":{"page_token_id":1}}"#)
+                .custom_params
+                .is_some()
+        );
     }
 
     /// `skip_tokenizer_init` has no tokenizer, so the text-matching stop features
